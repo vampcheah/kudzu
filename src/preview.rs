@@ -6,7 +6,7 @@ use std::{
     time::SystemTime,
 };
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Sender, unbounded};
 
 use crate::{event::AppEvent, filetype};
 
@@ -18,10 +18,18 @@ pub struct Preview {
     pub loading: bool,
 }
 
-#[derive(Debug, Default)]
+struct PreviewJob {
+    generation: u64,
+    path: PathBuf,
+}
+
+#[derive(Default)]
 pub struct PreviewState {
     pub current: Option<Preview>,
     generation: u64,
+    /// Lazily-spawned single worker; requests that pile up are collapsed to the
+    /// latest so fast scrolling doesn't spawn a thread (and blocking I/O) per row.
+    worker: Option<Sender<PreviewJob>>,
 }
 
 impl PreviewState {
@@ -42,14 +50,8 @@ impl PreviewState {
             lines: vec!["loading...".to_string()],
             loading: true,
         });
-        thread::spawn(move || {
-            let lines = build_preview(&path, 120);
-            let _ = tx.send(AppEvent::PreviewReady {
-                generation,
-                path,
-                lines,
-            });
-        });
+        let worker = self.worker.get_or_insert_with(|| spawn_worker(tx));
+        let _ = worker.send(PreviewJob { generation, path });
     }
 
     pub fn accept(&mut self, generation: u64, path: PathBuf, lines: Vec<String>) -> bool {
@@ -63,6 +65,30 @@ impl PreviewState {
         current.loading = false;
         true
     }
+}
+
+fn spawn_worker(tx: Sender<AppEvent>) -> Sender<PreviewJob> {
+    let (job_tx, job_rx) = unbounded::<PreviewJob>();
+    thread::spawn(move || {
+        while let Ok(mut job) = job_rx.recv() {
+            // Collapse any queued requests to the most recent one.
+            while let Ok(newer) = job_rx.try_recv() {
+                job = newer;
+            }
+            let lines = build_preview(&job.path, 120);
+            if tx
+                .send(AppEvent::PreviewReady {
+                    generation: job.generation,
+                    path: job.path,
+                    lines,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    job_tx
 }
 
 pub fn build_preview(path: &Path, max_lines: usize) -> Vec<String> {

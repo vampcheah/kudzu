@@ -409,10 +409,11 @@ impl App {
                     if let Some(parent) = path.parent() {
                         changed.push(parent.to_path_buf());
                     }
-                    if path.is_dir() {
-                        fs::remove_dir_all(&path)?;
-                    } else if path.exists() {
-                        fs::remove_file(&path)?;
+                    // Recoverable: send to trash rather than hard-deleting, to
+                    // match the delete command and keep undo reversible.
+                    if path.exists() {
+                        trash::delete(&path)
+                            .with_context(|| format!("undo delete {}", path.display()))?;
                     }
                 }
                 refresh_dirs(self, changed);
@@ -735,16 +736,17 @@ fn run_paste_operation(
             errors.push(format!("cannot paste {}", src.display()));
             continue;
         };
-        let Some(dest) = resolve_destination(&target_dir.join(name), policy) else {
+        // Refuse to paste a directory into itself or one of its descendants:
+        // the copy would recurse into the destination it is creating and fill
+        // the disk.
+        if target_dir == *src || target_dir.starts_with(src) {
+            errors.push(format!("{}: cannot paste into itself", src.display()));
+            continue;
+        }
+        let Some((dest, overwrite)) = resolve_destination(&target_dir.join(name), policy) else {
             continue;
         };
-        let res = match clipboard.mode {
-            ClipboardMode::Copy => copy_path(src, &dest),
-            ClipboardMode::Move => fs::rename(src, &dest).or_else(|_| {
-                copy_path(src, &dest)?;
-                remove_path(src)
-            }),
-        };
+        let res = place(src, &dest, clipboard.mode, overwrite);
         match res {
             Ok(()) => {
                 copied_paths.push(dest.clone());
@@ -787,18 +789,67 @@ fn run_paste_operation(
     }
 }
 
-fn resolve_destination(path: &Path, policy: ConflictPolicy) -> Option<PathBuf> {
+/// Resolve where a pasted item should land. Returns the destination and
+/// whether an existing entry there must be replaced. Does not touch the disk —
+/// removal of the old entry is deferred to `place` so a failed copy never
+/// destroys the existing destination first.
+fn resolve_destination(path: &Path, policy: ConflictPolicy) -> Option<(PathBuf, bool)> {
     if !path.exists() {
-        return Some(path.to_path_buf());
+        return Some((path.to_path_buf(), false));
     }
     match policy {
-        ConflictPolicy::Rename => Some(unique_destination(path)),
+        ConflictPolicy::Rename => Some((unique_destination(path), false)),
         ConflictPolicy::Skip => None,
-        ConflictPolicy::Overwrite => {
-            let _ = remove_path(path);
-            Some(path.to_path_buf())
+        ConflictPolicy::Overwrite => Some((path.to_path_buf(), true)),
+    }
+}
+
+/// Copy or move `src` to `dest`. When `overwrite` and `dest` already exists,
+/// the new data is staged into a temp sibling first, and the old destination
+/// is only sent to the trash once the staged copy is in place — so an
+/// interrupted paste can never leave the destination destroyed.
+fn place(src: &Path, dest: &Path, mode: ClipboardMode, overwrite: bool) -> Result<()> {
+    let write_to = |target: &Path| -> Result<()> {
+        match mode {
+            ClipboardMode::Copy => copy_path(src, target),
+            ClipboardMode::Move => fs::rename(src, target).or_else(|_| {
+                copy_path(src, target)?;
+                remove_path(src)
+            }),
+        }
+    };
+
+    if overwrite && dest.exists() {
+        let tmp = temp_sibling(dest);
+        write_to(&tmp)?;
+        // Recoverable: the replaced entry goes to the trash, not a hard delete.
+        if let Err(e) = trash::delete(dest) {
+            let _ = remove_path(&tmp);
+            return Err(anyhow::anyhow!("trash {}: {}", dest.display(), e));
+        }
+        fs::rename(&tmp, dest).inspect_err(|_| {
+            let _ = remove_path(&tmp);
+        })?;
+        Ok(())
+    } else {
+        write_to(dest)
+    }
+}
+
+/// A sibling path of `dest` that does not yet exist, used as a staging target.
+fn temp_sibling(dest: &Path) -> PathBuf {
+    let base_name = dest
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("kudzu"));
+    for i in 0.. {
+        let mut name = base_name.to_os_string();
+        name.push(format!(".kudzu-tmp{i}"));
+        let candidate = dest.with_file_name(name);
+        if !candidate.exists() {
+            return candidate;
         }
     }
+    unreachable!("unbounded loop returns")
 }
 
 fn copy_path(src: &Path, dest: &Path) -> Result<()> {
@@ -846,4 +897,77 @@ fn remove_path(path: &Path) -> Result<()> {
         fs::remove_file(path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossbeam_channel::unbounded;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("kudzu-ops-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn resolve_destination_respects_policy() {
+        let root = tmp("resolve");
+        let missing = root.join("new.txt");
+        assert_eq!(
+            resolve_destination(&missing, ConflictPolicy::Overwrite),
+            Some((missing.clone(), false))
+        );
+
+        let existing = root.join("have.txt");
+        fs::write(&existing, "x").unwrap();
+        assert_eq!(resolve_destination(&existing, ConflictPolicy::Skip), None);
+        assert_eq!(
+            resolve_destination(&existing, ConflictPolicy::Overwrite),
+            Some((existing.clone(), true))
+        );
+        let (renamed, overwrite) = resolve_destination(&existing, ConflictPolicy::Rename).unwrap();
+        assert!(!overwrite);
+        assert!(!renamed.exists());
+        assert_ne!(renamed, existing);
+    }
+
+    #[test]
+    fn paste_into_self_is_refused_not_runaway() {
+        // A directory pasted into itself must error out immediately rather than
+        // recursing into the copy it creates and filling the disk.
+        let root = tmp("self");
+        let dir = root.join("proj");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "hello").unwrap();
+
+        let (tx, _rx) = unbounded();
+        let clipboard = Clipboard {
+            mode: ClipboardMode::Copy,
+            paths: vec![dir.clone()],
+        };
+        let result = run_paste_operation(
+            "copy".into(),
+            clipboard,
+            dir.clone(),
+            ConflictPolicy::Rename,
+            tx,
+        );
+        assert_eq!(result.errors.len(), 1);
+        assert!(result.errors[0].contains("into itself"));
+        // Nothing new should have been created inside the directory.
+        let entries = fs::read_dir(&dir).unwrap().count();
+        assert_eq!(entries, 1);
+    }
+
+    #[test]
+    fn temp_sibling_is_unique_and_nonexistent() {
+        let root = tmp("tmpsib");
+        let dest = root.join("file.txt");
+        fs::write(&dest, "x").unwrap();
+        let sib = temp_sibling(&dest);
+        assert!(!sib.exists());
+        assert_eq!(sib.parent(), dest.parent());
+    }
 }

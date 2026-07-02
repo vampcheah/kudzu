@@ -11,6 +11,7 @@ use std::{
     env, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -461,14 +462,29 @@ where
                         Err(e) => app.flash(e),
                     }
                 } else {
-                    suspend_and_run(terminal, |_| {
+                    // Stop the input thread from stealing stdin while the
+                    // editor owns the terminal.
+                    events.input_paused.store(true, Ordering::Relaxed);
+                    let result = suspend_and_run(terminal, |_| {
                         let editor = env::var("EDITOR")
                             .or_else(|_| env::var("VISUAL"))
                             .unwrap_or_else(|_| "vi".to_string());
-                        let _ = Command::new(&editor).arg(&path).status();
-                        Ok(())
-                    })?;
-                    app.flash(format!("opened {}", path.display()));
+                        // Parse `$EDITOR` so values like "code -w" or
+                        // "emacsclient -nw" launch instead of being treated as
+                        // a single binary name.
+                        let msg = match split_command(&editor) {
+                            Ok((bin, extra)) => {
+                                match Command::new(&bin).args(&extra).arg(&path).status() {
+                                    Ok(_) => format!("opened {}", path.display()),
+                                    Err(e) => format!("{bin}: {e}"),
+                                }
+                            }
+                            Err(e) => e,
+                        };
+                        Ok(msg)
+                    });
+                    events.input_paused.store(false, Ordering::Relaxed);
+                    app.flash(result?);
                 }
             }
             Action::OpenInGui(path) => {
@@ -591,10 +607,11 @@ fn emit_osc7(w: &mut impl io::Write, dir: &Path) {
     let _ = w.flush();
 }
 
-/// Leave the alternate screen / raw mode, run `f`, then restore.
-fn suspend_and_run<B: Backend + io::Write, F>(terminal: &mut Terminal<B>, f: F) -> Result<()>
+/// Leave the alternate screen / raw mode, run `f`, then restore. Returns
+/// whatever `f` produced (after the terminal is restored).
+fn suspend_and_run<B: Backend + io::Write, F, T>(terminal: &mut Terminal<B>, f: F) -> Result<T>
 where
-    F: FnOnce(&mut Terminal<B>) -> Result<()>,
+    F: FnOnce(&mut Terminal<B>) -> Result<T>,
     B::Error: Send + Sync + 'static,
 {
     disable_raw_mode()?;

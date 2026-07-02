@@ -16,6 +16,10 @@
 # Codex local workspace marker
 .codex
 
+# Local tooling indexes
+.codegraph/
+.serena/
+
 # OS
 .DS_Store
 Thumbs.db

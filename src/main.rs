@@ -31,7 +31,7 @@ fn main() -> Result<()> {
 fn normalize_root(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
-        return strip_windows_verbatim_prefix(&path);
+        strip_windows_verbatim_prefix(&path)
     }
     #[cfg(not(windows))]
     {

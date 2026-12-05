@@ -65,6 +65,12 @@ impl PreviewState {
         current.loading = false;
         true
     }
+
+    /// Drop the cached preview so the next `request()` reloads from disk.
+    pub fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.current = None;
+    }
 }
 
 fn spawn_worker(tx: Sender<AppEvent>) -> Sender<PreviewJob> {
@@ -93,11 +99,29 @@ fn spawn_worker(tx: Sender<AppEvent>) -> Sender<PreviewJob> {
 
 pub fn build_preview(path: &Path, max_lines: usize) -> Vec<String> {
     let mut lines = Vec::new();
-    let name = filetype::short_path(path);
+    let name = filetype::sanitize_for_terminal(&filetype::short_path(path));
     lines.push(name);
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let Ok(sym_meta) = fs::symlink_metadata(path) else {
         lines.push("unreadable".to_string());
         return lines;
+    };
+    let is_symlink = sym_meta.file_type().is_symlink();
+    let meta = if is_symlink {
+        if let Ok(target) = fs::read_link(path) {
+            lines.push(format!(
+                "→ {}",
+                filetype::sanitize_for_terminal(&target.display().to_string())
+            ));
+        }
+        match fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => {
+                lines.push("broken symlink".to_string());
+                return lines;
+            }
+        }
+    } else {
+        sym_meta
     };
     let kind = filetype::detect_path(path);
     lines.push(format!("{} · {}", kind.label(), human_size(meta.len())));
@@ -130,14 +154,11 @@ pub fn build_preview(path: &Path, max_lines: usize) -> Vec<String> {
     }
 
     if !meta.is_file() {
+        lines.push(format!("{} file", kind.label()));
         return lines;
     }
     if kind.should_use_file_opener() {
         lines.push(format!("{} content", kind.label()));
-        return lines;
-    }
-    if let Some(summary) = structured_preview(path) {
-        lines.extend(summary);
         return lines;
     }
     let mut file = match fs::File::open(path) {
@@ -148,45 +169,24 @@ pub fn build_preview(path: &Path, max_lines: usize) -> Vec<String> {
         }
     };
     let mut buf = vec![0; 32 * 1024];
-    let n = file.read(&mut buf).unwrap_or(0);
+    let n = match file.read(&mut buf) {
+        Ok(n) => n,
+        Err(_) => {
+            lines.push("unreadable".to_string());
+            return lines;
+        }
+    };
     buf.truncate(n);
     if filetype::detect_sample(path, &buf).should_use_file_opener() {
         lines.push("binary content".to_string());
         return lines;
     }
-    let text = String::from_utf8_lossy(&buf);
+    let trimmed = filetype::trim_incomplete_utf8_tail(&buf);
+    let text = String::from_utf8_lossy(trimmed);
     for line in text.lines().take(max_lines.saturating_sub(lines.len())) {
-        lines.push(line.to_string());
+        lines.push(filetype::sanitize_for_terminal(line));
     }
     lines
-}
-
-fn structured_preview(path: &Path) -> Option<Vec<String>> {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())?
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "json" => {
-            let text = fs::read_to_string(path).ok()?;
-            let trimmed = text.trim_start();
-            let kind = if trimmed.starts_with('{') {
-                "object"
-            } else if trimmed.starts_with('[') {
-                "array"
-            } else {
-                "value"
-            };
-            Some(vec![format!("json {kind}")])
-        }
-        "toml" => {
-            let text = fs::read_to_string(path).ok()?;
-            let value: toml::Value = toml::from_str(&text).ok()?;
-            Some(vec![format!("toml {}", value.type_str())])
-        }
-        _ => None,
-    }
 }
 
 fn system_time_label(time: SystemTime) -> Option<String> {
@@ -226,17 +226,24 @@ pub fn human_size(bytes: u64) -> String {
 mod tests {
     use super::*;
 
-    fn tmp(tag: &str) -> PathBuf {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tmp(tag: &str) -> TempDir {
         let d = std::env::temp_dir().join(format!("kudzu-preview-{}-{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        d
+        TempDir(d)
     }
 
     #[test]
     fn previews_text_without_binary_dump() {
         let root = tmp("text");
-        let file = root.join("note.txt");
+        let file = root.0.join("note.txt");
         fs::write(&file, "hello\nworld\n").unwrap();
         let lines = build_preview(&file, 20);
         assert!(lines.iter().any(|l| l == "hello"));
@@ -245,9 +252,19 @@ mod tests {
     #[test]
     fn previews_binary_as_kind() {
         let root = tmp("bin");
-        let file = root.join("image");
+        let file = root.0.join("image");
         fs::write(&file, b"\x89PNG\r\n\x1a\nmore").unwrap();
         let lines = build_preview(&file, 20);
         assert!(lines.iter().any(|l| l.contains("image content")));
+    }
+
+    #[test]
+    fn previews_json_text_and_sanitizes_control_chars() {
+        let root = tmp("json");
+        let file = root.0.join("data.json");
+        fs::write(&file, "{\n\t\"key\": \"\x1b[31mred\"\n}\n").unwrap();
+        let lines = build_preview(&file, 20);
+        assert!(lines.iter().any(|l| l.contains("\"key\"")));
+        assert!(lines.iter().all(|l| !l.contains('\x1b')));
     }
 }

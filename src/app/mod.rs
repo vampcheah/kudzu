@@ -11,7 +11,7 @@ use std::{
     env, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::Ordering,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -36,9 +36,6 @@ use crate::{
 };
 
 use crossterm::event::Event as CtEvent;
-
-/// Number of pages in the help overlay (must match HELP_PAGES in ui.rs).
-pub const HELP_PAGES_LEN: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -264,13 +261,12 @@ impl App {
         }
     }
 
-    pub(super) fn enter_search(&mut self) -> Result<()> {
+    pub(super) fn enter_search(&mut self) {
         self.mode = Mode::Search;
         self.search.set_query("");
         self.search
             .start_indexing(self.tree.root.clone(), self.tree.opts);
         self.flash("indexing\u{2026}");
-        Ok(())
     }
 
     pub(super) fn exit_search(&mut self) {
@@ -310,7 +306,14 @@ impl App {
 
     pub fn on_fs_changed(&mut self, paths: Vec<PathBuf>) {
         let mut refreshed = 0usize;
+        let preview_path = self.preview.current.as_ref().map(|p| p.path.clone());
+        let mut invalidate_preview = false;
         for p in paths {
+            if let Some(ref cur) = preview_path
+                && (cur == &p || cur.parent() == Some(p.as_path()))
+            {
+                invalidate_preview = true;
+            }
             if self.tree.find_by_path(&p).is_some() {
                 if let Err(e) = self.tree.refresh_dir(&p) {
                     self.flash(format!("refresh error: {e}"));
@@ -318,6 +321,9 @@ impl App {
                     refreshed += 1;
                 }
             }
+        }
+        if invalidate_preview {
+            self.preview.invalidate();
         }
         if refreshed > 0 && self.selected >= self.tree.visible.len() {
             self.selected = self.tree.visible.len().saturating_sub(1);
@@ -347,11 +353,22 @@ impl App {
         }
         self.tree.rebuild_visible();
         self.drain_watch();
+        if self.selected >= self.tree.visible.len() {
+            self.selected = self.tree.visible.len().saturating_sub(1);
+        }
+        self.preview.invalidate();
         for p in &result.moved_paths {
             self.marked.remove(p);
         }
-        if !result.moved_paths.is_empty() {
-            self.clipboard = None;
+        if !result.moved_paths.is_empty()
+            && let Some(clip) = self.clipboard.as_mut()
+            && clip.mode == ClipboardMode::Move
+        {
+            let moved: HashSet<&PathBuf> = result.moved_paths.iter().collect();
+            clip.paths.retain(|p| !moved.contains(p));
+            if clip.paths.is_empty() {
+                self.clipboard = None;
+            }
         }
         if let Some(undo) = result.undo {
             self.undo = Some(undo);
@@ -380,7 +397,8 @@ where
     let events = EventLoop::new()?;
     let mut app = App::new(root, cfg, events.tx.clone())?;
 
-    // Initial draw.
+    // Request initial preview before the first frame so wide terminals populate immediately.
+    app.request_preview();
     terminal.draw(|f| ui::draw(f, &mut app))?;
     if app.cfg.osc7 {
         emit_osc7(terminal.backend_mut(), &app.tree.root.clone());
@@ -408,8 +426,10 @@ where
             AppEvent::IndexDone(generation) => {
                 if generation == app.search.current_generation() {
                     app.search.indexing = false;
-                    app.status.clear();
-                    app.status_until = None;
+                    if app.status == "indexing\u{2026}" {
+                        app.status.clear();
+                        app.status_until = None;
+                    }
                 }
                 (Action::None, true)
             }
@@ -463,12 +483,14 @@ where
                     }
                 } else {
                     // Stop the input thread from stealing stdin while the
-                    // editor owns the terminal.
-                    events.input_paused.store(true, Ordering::Relaxed);
+                    // editor owns the terminal, waiting until it has parked.
+                    events.pause_input();
                     let result = suspend_and_run(terminal, |_| {
                         let editor = env::var("EDITOR")
-                            .or_else(|_| env::var("VISUAL"))
-                            .unwrap_or_else(|_| "vi".to_string());
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| env::var("VISUAL").ok().filter(|s| !s.trim().is_empty()))
+                            .unwrap_or_else(|| crate::config::default_editor().to_string());
                         // Parse `$EDITOR` so values like "code -w" or
                         // "emacsclient -nw" launch instead of being treated as
                         // a single binary name.
@@ -483,7 +505,12 @@ where
                         };
                         Ok(msg)
                     });
-                    events.input_paused.store(false, Ordering::Relaxed);
+                    events.resume_input();
+                    app.preview.invalidate();
+                    if let Some(parent) = path.parent() {
+                        let _ = app.tree.refresh_dir(parent);
+                        app.drain_watch();
+                    }
                     app.flash(result?);
                 }
             }
@@ -518,18 +545,24 @@ fn should_use_file_opener(path: &Path) -> bool {
 }
 
 /// Spawn a detached process with all stdio connected to /dev/null.
+/// Reaps the child on a background thread to avoid leaving zombie processes.
 /// Returns the binary name on success or a `"bin: err"` string on failure.
 fn spawn_detached(cmd: &str, path: &Path) -> Result<String, String> {
     let (bin, extra) = split_command(cmd)?;
-    Command::new(&bin)
+    let mut child = Command::new(&bin)
         .args(&extra)
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| bin.clone())
-        .map_err(|e| format!("{}: {}", bin, e))
+        .map_err(|e| format!("{}: {}", bin, e))?;
+    let _ = thread::Builder::new()
+        .name("kudzu-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(bin)
 }
 
 fn apply_watch_delta(watcher: &mut FsWatcher, delta: WatchDelta) {
@@ -549,7 +582,7 @@ fn apply_watch_delta(watcher: &mut FsWatcher, delta: WatchDelta) {
 fn split_command(cmd: &str) -> Result<(String, Vec<String>), String> {
     let parts = parse_command(cmd)?;
     let mut parts = parts.into_iter();
-    let bin = parts.next().unwrap_or_else(|| "xdg-open".to_string());
+    let bin = parts.next().ok_or_else(|| "empty command".to_string())?;
     Ok((bin, parts.collect()))
 }
 
@@ -601,9 +634,34 @@ fn percent_encode_path(path: &str) -> String {
     out
 }
 
+fn osc7_uri(dir: &Path) -> String {
+    let raw = dir.to_string_lossy();
+    let normalized = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("/{}", rest.replace('\\', "/"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let slashed = rest.replace('\\', "/");
+        if slashed.starts_with('/') {
+            slashed
+        } else {
+            format!("/{slashed}")
+        }
+    } else if cfg!(windows) {
+        let slashed = raw.replace('\\', "/");
+        if slashed.starts_with('/') {
+            slashed
+        } else {
+            format!("/{slashed}")
+        }
+    } else {
+        raw.into_owned()
+    };
+    let encoded = percent_encode_path(&normalized);
+    format!("file://{encoded}")
+}
+
 fn emit_osc7(w: &mut impl io::Write, dir: &Path) {
-    let encoded = percent_encode_path(&dir.to_string_lossy());
-    let _ = write!(w, "\x1b]7;file://{}\x07", encoded);
+    let uri = osc7_uri(dir);
+    let _ = write!(w, "\x1b]7;{uri}\x07");
     let _ = w.flush();
 }
 
@@ -655,6 +713,23 @@ mod tests {
     #[test]
     fn split_command_rejects_unterminated_quote() {
         assert!(split_command(r#""editor"#).is_err());
+    }
+
+    #[test]
+    fn split_command_rejects_empty() {
+        assert!(split_command("   ").is_err());
+    }
+
+    #[test]
+    fn osc7_uri_strips_windows_verbatim_prefix() {
+        assert_eq!(
+            osc7_uri(Path::new(r"\\?\C:\Users\me\my dir")),
+            "file:///C%3A/Users/me/my%20dir"
+        );
+        assert_eq!(
+            osc7_uri(Path::new("/home/me/my dir")),
+            "file:///home/me/my%20dir"
+        );
     }
 
     #[test]

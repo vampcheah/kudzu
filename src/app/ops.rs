@@ -4,7 +4,7 @@ use std::{
     thread,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::prompt::{Prompt, PromptKind};
@@ -77,9 +77,10 @@ impl App {
     }
 
     pub(super) fn start_delete(&mut self) {
+        self.marked.remove(&self.tree.root);
         if !self.marked.is_empty() {
             self.input = Some(Prompt {
-                kind: PromptKind::Delete,
+                kind: PromptKind::DeleteMarked,
                 buffer: String::new(),
                 cursor: 0,
                 target: self.tree.root.clone(),
@@ -161,6 +162,10 @@ impl App {
     }
 
     pub(super) fn toggle_mark_path(&mut self, path: PathBuf) {
+        if path == self.tree.root {
+            self.flash("cannot mark the root");
+            return;
+        }
         if self.marked.remove(&path) {
             self.flash(format!("unmarked {}", short_path(&path)));
         } else {
@@ -196,6 +201,10 @@ impl App {
             return;
         };
         let Some(anchor) = self.mark_anchor.clone() else {
+            if current == self.tree.root {
+                self.flash("cannot mark the root");
+                return;
+            }
             self.marked.insert(current.clone());
             self.mark_anchor = Some(current.clone());
             self.flash(format!("marked {}", short_path(&current)));
@@ -224,8 +233,10 @@ impl App {
                             .collect::<Vec<_>>()
                     }
                     _ => {
-                        self.mark_anchor = Some(current.clone());
-                        self.marked.insert(current.clone());
+                        if current != self.tree.root {
+                            self.mark_anchor = Some(current.clone());
+                            self.marked.insert(current);
+                        }
                         self.flash("range anchor is no longer visible");
                         return;
                     }
@@ -298,9 +309,15 @@ impl App {
     }
 
     pub(super) fn stage_clipboard(&mut self, mode: ClipboardMode) {
-        let paths = self.selected_or_marked_paths();
+        let mut paths = self.selected_or_marked_paths();
+        let had_any = !paths.is_empty();
+        paths.retain(|p| p != &self.tree.root);
         if paths.is_empty() {
-            self.flash("nothing selected");
+            if had_any {
+                self.flash("cannot copy or cut the root");
+            } else {
+                self.flash("nothing selected");
+            }
             return;
         }
         let count = paths.len();
@@ -312,22 +329,22 @@ impl App {
         self.flash(format!("{verb} {count} item(s)"));
     }
 
-    pub(super) fn paste_clipboard(&mut self) -> Result<()> {
+    pub(super) fn paste_clipboard(&mut self) {
         if self.operation.is_some() {
             self.flash("operation already running");
-            return Ok(());
+            return;
         }
         let Some(clipboard) = self.clipboard.clone() else {
             self.flash("clipboard empty");
-            return Ok(());
+            return;
         };
         let Some(target_dir) = self.current_dir_for_paste() else {
             self.flash("no paste target");
-            return Ok(());
+            return;
         };
         if !target_dir.is_dir() {
             self.flash("paste target is not a directory");
-            return Ok(());
+            return;
         }
         let tx = self.tx.clone();
         let policy = self.conflict_policy;
@@ -346,7 +363,6 @@ impl App {
             let result = run_paste_operation(label, clipboard, target_dir, policy, tx.clone());
             let _ = tx.send(crate::event::AppEvent::OperationDone(result));
         });
-        Ok(())
     }
 
     pub(super) fn cycle_conflict_policy(&mut self) {
@@ -368,27 +384,36 @@ impl App {
         self.flash(format!("bookmarked {}", dir.display()));
     }
 
-    pub(super) fn jump_bookmark(&mut self) -> Result<()> {
+    pub(super) fn jump_bookmark(&mut self) -> Action {
         if self.bookmarks.is_empty() {
             self.flash("no bookmarks");
-            return Ok(());
+            return Action::None;
         }
         let dir = self.bookmarks.remove(0);
+        if !dir.is_dir() {
+            self.flash(format!("bookmark missing: {}", dir.display()));
+            return Action::None;
+        }
         self.bookmarks.push(dir.clone());
-        self.replace_root(dir.clone())?;
+        if let Err(e) = self.replace_root(dir.clone()) {
+            self.flash(format!("bookmark failed: {e}"));
+            return Action::None;
+        }
         self.selected = 0;
+        self.preview.invalidate();
         self.flash(format!("root: {}", dir.display()));
-        Ok(())
+        Action::RootChanged
     }
 
-    pub(super) fn undo_last(&mut self) -> Result<()> {
+    pub(super) fn undo_last(&mut self) {
         let Some(undo) = self.undo.take() else {
             self.flash("nothing to undo");
-            return Ok(());
+            return;
         };
         match undo {
             UndoAction::Move { pairs } => {
                 let mut changed = Vec::new();
+                let mut errors = Vec::new();
                 for (from, to) in pairs {
                     if let Some(parent) = from.parent() {
                         changed.push(parent.to_path_buf());
@@ -396,31 +421,48 @@ impl App {
                     if let Some(parent) = to.parent() {
                         changed.push(parent.to_path_buf());
                     }
-                    fs::rename(&from, &to).with_context(|| {
-                        format!("undo move {} to {}", from.display(), to.display())
-                    })?;
+                    if !path_exists(&from) {
+                        errors.push(format!("missing {}", from.display()));
+                        continue;
+                    }
+                    if path_exists(&to) {
+                        errors.push(format!("destination exists: {}", to.display()));
+                        continue;
+                    }
+                    if let Err(e) = move_path(&from, &to) {
+                        errors.push(format!("undo move {}: {e}", from.display()));
+                    }
                 }
                 refresh_dirs(self, changed);
-                self.flash("undo complete");
+                if errors.is_empty() {
+                    self.flash("undo complete");
+                } else {
+                    self.flash(format!("undo failed: {}", errors[0]));
+                }
             }
             UndoAction::Delete { paths } => {
                 let mut changed = Vec::new();
+                let mut errors = Vec::new();
                 for path in paths {
                     if let Some(parent) = path.parent() {
                         changed.push(parent.to_path_buf());
                     }
                     // Recoverable: send to trash rather than hard-deleting, to
                     // match the delete command and keep undo reversible.
-                    if path.exists() {
-                        trash::delete(&path)
-                            .with_context(|| format!("undo delete {}", path.display()))?;
+                    if path_exists(&path)
+                        && let Err(e) = trash::delete(&path)
+                    {
+                        errors.push(format!("undo delete {}: {e}", path.display()));
                     }
                 }
                 refresh_dirs(self, changed);
-                self.flash("undo complete");
+                if errors.is_empty() {
+                    self.flash("undo complete");
+                } else {
+                    self.flash(format!("undo failed: {}", errors[0]));
+                }
             }
         }
-        Ok(())
     }
 
     pub(super) fn start_command(&mut self) {
@@ -441,7 +483,7 @@ impl App {
             Some(p) => p,
             None => return Ok(Action::None),
         };
-        if prompt.kind == PromptKind::Delete {
+        if matches!(prompt.kind, PromptKind::Delete | PromptKind::DeleteMarked) {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => return self.confirm_prompt(),
                 _ => {
@@ -486,25 +528,26 @@ impl App {
             None => return Ok(Action::None),
         };
         if prompt.kind == PromptKind::Delete {
-            return self.perform_delete(&prompt.target);
+            return self.perform_delete_paths(vec![prompt.target]);
+        }
+        if prompt.kind == PromptKind::DeleteMarked {
+            let mut paths: Vec<PathBuf> = self.marked.iter().cloned().collect();
+            paths.sort();
+            return self.perform_delete_paths(paths);
         }
         if prompt.kind == PromptKind::Command {
             return self.execute_command(prompt.buffer.trim());
         }
         let name = prompt.buffer.trim().to_string();
-        if name.is_empty() {
-            self.flash("cancelled: empty name");
-            return Ok(Action::None);
-        }
-        if name.contains('/') || name.contains('\\') {
-            self.flash("name may not contain path separators");
+        if let Err(reason) = validate_entry_name(&name) {
+            self.flash(reason);
             return Ok(Action::None);
         }
 
         match prompt.kind {
             PromptKind::NewFile => {
                 let new_path = prompt.target.join(&name);
-                if new_path.exists() {
+                if path_exists(&new_path) {
                     self.flash(format!("exists: {}", name));
                     return Ok(Action::None);
                 }
@@ -517,7 +560,7 @@ impl App {
             }
             PromptKind::NewFolder => {
                 let new_path = prompt.target.join(&name);
-                if new_path.exists() {
+                if path_exists(&new_path) {
                     self.flash(format!("exists: {}", name));
                     return Ok(Action::None);
                 }
@@ -528,7 +571,7 @@ impl App {
                 self.post_mutation(&prompt.target, Some(&new_path));
                 self.flash(format!("created {}/", name));
             }
-            PromptKind::Delete => unreachable!("handled above"),
+            PromptKind::Delete | PromptKind::DeleteMarked => unreachable!("handled above"),
             PromptKind::Command => unreachable!("handled above"),
             PromptKind::Rename => {
                 let parent = match prompt.target.parent() {
@@ -547,7 +590,7 @@ impl App {
                     return Ok(Action::None);
                 }
                 let new_path = parent.join(&name);
-                if new_path.exists() {
+                if path_exists(&new_path) {
                     self.flash(format!("exists: {}", name));
                     return Ok(Action::None);
                 }
@@ -571,13 +614,17 @@ impl App {
             "" => self.flash("cancelled"),
             "q" | "quit" => self.should_quit = true,
             "help" => self.show_help = true,
-            "rescan" | "r" => {
-                self.tree.rescan()?;
-                self.flash("rescanned");
-            }
+            "rescan" | "r" => match self.tree.rescan() {
+                Ok(()) => {
+                    self.selected = self.selected.min(self.tree.visible.len().saturating_sub(1));
+                    self.preview.invalidate();
+                    self.flash("rescanned");
+                }
+                Err(e) => self.flash(format!("rescan failed: {e}")),
+            },
             "copy" | "yank" => self.stage_clipboard(ClipboardMode::Copy),
             "cut" => self.stage_clipboard(ClipboardMode::Move),
-            "paste" => self.paste_clipboard()?,
+            "paste" => self.paste_clipboard(),
             "mark" => match parts.next() {
                 None => self.toggle_mark_current(),
                 Some("visible") | Some("all") => {
@@ -595,8 +642,8 @@ impl App {
             "invert" => self.invert_visible_marks(),
             "clear" => self.clear_marks(),
             "bookmark" => self.add_bookmark(),
-            "jump" => self.jump_bookmark()?,
-            "undo" => self.undo_last()?,
+            "jump" => return Ok(self.jump_bookmark()),
+            "undo" => self.undo_last(),
             "conflict" => match parts.next() {
                 Some("rename") => self.conflict_policy = ConflictPolicy::Rename,
                 Some("skip") => self.conflict_policy = ConflictPolicy::Skip,
@@ -613,43 +660,50 @@ impl App {
         Ok(Action::None)
     }
 
-    pub(super) fn perform_delete(&mut self, target: &Path) -> Result<Action> {
-        let targets = if self.marked.is_empty() {
-            vec![target.to_path_buf()]
-        } else {
-            let mut paths: Vec<PathBuf> = self.marked.iter().cloned().collect();
-            paths.sort();
-            paths
-        };
-        let parent = match targets.first().and_then(|p| p.parent()) {
-            Some(p) => p.to_path_buf(),
-            None => {
-                self.flash("cannot delete: no parent");
-                return Ok(Action::None);
-            }
-        };
-        let name = targets[0]
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| targets[0].display().to_string());
+    pub(super) fn perform_delete_paths(&mut self, mut targets: Vec<PathBuf>) -> Result<Action> {
+        targets.retain(|p| p != &self.tree.root);
+        if targets.is_empty() {
+            self.flash("cannot delete the root");
+            return Ok(Action::None);
+        }
         let prev_pos = self.selected;
-        for path in &targets {
-            if let Err(e) = trash::delete(path) {
-                self.flash(format!("trash failed: {}", e));
-                return Ok(Action::None);
+        let mut deleted = Vec::new();
+        let mut changed_dirs = Vec::new();
+        let mut errors = Vec::new();
+        for path in targets {
+            match trash::delete(&path) {
+                Ok(()) => {
+                    if let Some(parent) = path.parent() {
+                        changed_dirs.push(parent.to_path_buf());
+                    }
+                    self.marked.remove(&path);
+                    deleted.push(path);
+                }
+                Err(e) => errors.push(format!("{}: {}", short_path(&path), e)),
             }
         }
-        self.marked.clear();
-        self.post_mutation(&parent, None);
-        if !self.tree.visible.is_empty() {
-            self.selected = prev_pos.min(self.tree.visible.len() - 1);
-        } else {
-            self.selected = 0;
+        if !changed_dirs.is_empty() {
+            refresh_dirs(self, changed_dirs);
+            if !self.tree.visible.is_empty() {
+                self.selected = prev_pos.min(self.tree.visible.len() - 1);
+            } else {
+                self.selected = 0;
+            }
         }
-        if targets.len() == 1 {
-            self.flash(format!("moved to trash: {}", name));
+        if errors.is_empty() {
+            if deleted.len() == 1 {
+                self.flash(format!("moved to trash: {}", short_path(&deleted[0])));
+            } else {
+                self.flash(format!("moved {} items to trash", deleted.len()));
+            }
+        } else if deleted.is_empty() {
+            self.flash(format!("trash failed: {}", errors[0]));
         } else {
-            self.flash(format!("moved {} items to trash", targets.len()));
+            self.flash(format!(
+                "trashed {}, {} failed",
+                deleted.len(),
+                errors.len()
+            ));
         }
         Ok(Action::None)
     }
@@ -671,6 +725,7 @@ impl App {
             return;
         }
         self.tree.rebuild_visible();
+        self.preview.invalidate();
         if let Some(path) = select_path
             && let Some(node_idx) = self.tree.find_by_path(path)
             && let Some(pos) = self.tree.visible.iter().position(|&i| i == node_idx)
@@ -687,8 +742,46 @@ fn short_path(path: &Path) -> String {
     filetype::short_path(path)
 }
 
+fn validate_entry_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("cancelled: empty name");
+    }
+    if name == "." || name == ".." {
+        return Err("invalid entry name");
+    }
+    if name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return Err("name may not contain path separators");
+    }
+    Ok(())
+}
+
+/// True if an entry exists at `path`, including broken symlinks.
+fn path_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn is_same_or_descendant(src: &Path, target_dir: &Path) -> bool {
+    if target_dir == src || target_dir.starts_with(src) {
+        return true;
+    }
+    if let (Ok(c_src), Ok(c_target)) = (fs::canonicalize(src), fs::canonicalize(target_dir)) {
+        return c_target == c_src || c_target.starts_with(&c_src);
+    }
+    false
+}
+
+fn paths_refer_to_same_entry(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    false
+}
+
 fn unique_destination(path: &Path) -> PathBuf {
-    if !path.exists() {
+    if !path_exists(path) {
         return path.to_path_buf();
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -703,7 +796,7 @@ fn unique_destination(path: &Path) -> PathBuf {
             _ => format!("{stem} copy {i}"),
         };
         let candidate = parent.join(name);
-        if !candidate.exists() {
+        if !path_exists(&candidate) {
             return candidate;
         }
     }
@@ -739,13 +832,18 @@ fn run_paste_operation(
         // Refuse to paste a directory into itself or one of its descendants:
         // the copy would recurse into the destination it is creating and fill
         // the disk.
-        if target_dir == *src || target_dir.starts_with(src) {
+        if is_same_or_descendant(src, &target_dir) {
             errors.push(format!("{}: cannot paste into itself", src.display()));
             continue;
         }
         let Some((dest, overwrite)) = resolve_destination(&target_dir.join(name), policy) else {
             continue;
         };
+        if paths_refer_to_same_entry(src, &dest) {
+            // Moving or overwriting an entry onto itself is a no-op; never
+            // stage-and-trash it (which would destroy the only copy).
+            continue;
+        }
         let res = place(src, &dest, clipboard.mode, overwrite);
         match res {
             Ok(()) => {
@@ -794,7 +892,7 @@ fn run_paste_operation(
 /// removal of the old entry is deferred to `place` so a failed copy never
 /// destroys the existing destination first.
 fn resolve_destination(path: &Path, policy: ConflictPolicy) -> Option<(PathBuf, bool)> {
-    if !path.exists() {
+    if !path_exists(path) {
         return Some((path.to_path_buf(), false));
     }
     match policy {
@@ -804,35 +902,74 @@ fn resolve_destination(path: &Path, policy: ConflictPolicy) -> Option<(PathBuf, 
     }
 }
 
+fn move_path(src: &Path, dest: &Path) -> Result<()> {
+    fs::rename(src, dest).or_else(|_| {
+        copy_path(src, dest)?;
+        remove_path(src)
+    })
+}
+
 /// Copy or move `src` to `dest`. When `overwrite` and `dest` already exists,
 /// the new data is staged into a temp sibling first, and the old destination
 /// is only sent to the trash once the staged copy is in place — so an
-/// interrupted paste can never leave the destination destroyed.
+/// interrupted paste can never destroy either `src` or `dest`.
 fn place(src: &Path, dest: &Path, mode: ClipboardMode, overwrite: bool) -> Result<()> {
-    let write_to = |target: &Path| -> Result<()> {
-        match mode {
-            ClipboardMode::Copy => copy_path(src, target),
-            ClipboardMode::Move => fs::rename(src, target).or_else(|_| {
-                copy_path(src, target)?;
-                remove_path(src)
-            }),
-        }
-    };
-
-    if overwrite && dest.exists() {
+    if paths_refer_to_same_entry(src, dest) {
+        return Ok(());
+    }
+    if overwrite && path_exists(dest) {
         let tmp = temp_sibling(dest);
-        write_to(&tmp)?;
-        // Recoverable: the replaced entry goes to the trash, not a hard delete.
-        if let Err(e) = trash::delete(dest) {
-            let _ = remove_path(&tmp);
-            return Err(anyhow::anyhow!("trash {}: {}", dest.display(), e));
+        match mode {
+            ClipboardMode::Copy => {
+                copy_path(src, &tmp)?;
+                if let Err(e) = trash::delete(dest) {
+                    let _ = remove_path(&tmp);
+                    return Err(anyhow::anyhow!("trash {}: {}", dest.display(), e));
+                }
+                fs::rename(&tmp, dest).inspect_err(|_| {
+                    let _ = remove_path(&tmp);
+                })?;
+                Ok(())
+            }
+            ClipboardMode::Move => {
+                // Fast path: same-filesystem rename to staging sibling. On
+                // failure later we restore `tmp -> src` instead of deleting it.
+                if fs::rename(src, &tmp).is_ok() {
+                    if let Err(e) = trash::delete(dest) {
+                        let _ = fs::rename(&tmp, src);
+                        return Err(anyhow::anyhow!("trash {}: {}", dest.display(), e));
+                    }
+                    if let Err(e) = fs::rename(&tmp, dest) {
+                        let _ = fs::rename(&tmp, src);
+                        return Err(anyhow::anyhow!(
+                            "rename {} to {}: {}",
+                            tmp.display(),
+                            dest.display(),
+                            e
+                        ));
+                    }
+                    Ok(())
+                } else {
+                    // Cross-filesystem fallback: keep `src` intact until `dest`
+                    // has been replaced cleanly.
+                    copy_path(src, &tmp)?;
+                    if let Err(e) = trash::delete(dest) {
+                        let _ = remove_path(&tmp);
+                        return Err(anyhow::anyhow!("trash {}: {}", dest.display(), e));
+                    }
+                    if let Err(e) = fs::rename(&tmp, dest) {
+                        let _ = remove_path(&tmp);
+                        return Err(e.into());
+                    }
+                    remove_path(src)
+                }
+            }
         }
-        fs::rename(&tmp, dest).inspect_err(|_| {
-            let _ = remove_path(&tmp);
-        })?;
-        Ok(())
     } else {
-        write_to(dest)
+        match mode {
+            ClipboardMode::Copy => copy_path(src, dest),
+            ClipboardMode::Move => move_path(src, dest),
+        }
     }
 }
 
@@ -845,7 +982,7 @@ fn temp_sibling(dest: &Path) -> PathBuf {
         let mut name = base_name.to_os_string();
         name.push(format!(".kudzu-tmp{i}"));
         let candidate = dest.with_file_name(name);
-        if !candidate.exists() {
+        if !path_exists(&candidate) {
             return candidate;
         }
     }
@@ -887,6 +1024,10 @@ fn refresh_dirs(app: &mut App, dirs: Vec<PathBuf>) {
     }
     app.tree.rebuild_visible();
     app.drain_watch();
+    if app.selected >= app.tree.visible.len() {
+        app.selected = app.tree.visible.len().saturating_sub(1);
+    }
+    app.preview.invalidate();
 }
 
 fn remove_path(path: &Path) -> Result<()> {
@@ -894,6 +1035,15 @@ fn remove_path(path: &Path) -> Result<()> {
     if meta.is_dir() && !meta.file_type().is_symlink() {
         fs::remove_dir_all(path)?;
     } else {
+        #[cfg(windows)]
+        {
+            if meta.file_type().is_symlink()
+                && fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+            {
+                fs::remove_dir(path)?;
+                return Ok(());
+            }
+        }
         fs::remove_file(path)?;
     }
     Ok(())
@@ -902,13 +1052,28 @@ fn remove_path(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use crossbeam_channel::unbounded;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    fn tmp(tag: &str) -> PathBuf {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    impl std::ops::Deref for TempDir {
+        type Target = PathBuf;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    fn tmp(tag: &str) -> TempDir {
         let d = std::env::temp_dir().join(format!("kudzu-ops-{}-{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        d
+        TempDir(d)
     }
 
     #[test]
@@ -959,6 +1124,98 @@ mod tests {
         // Nothing new should have been created inside the directory.
         let entries = fs::read_dir(&dir).unwrap().count();
         assert_eq!(entries, 1);
+    }
+
+    #[test]
+    fn move_overwrite_onto_self_does_not_destroy_file() {
+        let root = tmp("move-self-overwrite");
+        let file = root.join("important.txt");
+        fs::write(&file, "precious data").unwrap();
+
+        let (tx, _rx) = unbounded();
+        let clipboard = Clipboard {
+            mode: ClipboardMode::Move,
+            paths: vec![file.clone()],
+        };
+        let result = run_paste_operation(
+            "move".into(),
+            clipboard,
+            root.0.clone(),
+            ConflictPolicy::Overwrite,
+            tx,
+        );
+        assert!(result.errors.is_empty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "precious data");
+    }
+
+    #[test]
+    fn root_cannot_be_marked_or_cut() {
+        let root = tmp("no-mark-root");
+        fs::write(root.join("a.txt"), "x").unwrap();
+        let (tx, _rx) = unbounded();
+        let mut app = App::new(root.0.clone(), Config::default(), tx).unwrap();
+        // Selection starts on root (index 0).
+        app.selected = 0;
+        app.toggle_mark_current();
+        assert!(app.marked.is_empty());
+
+        app.mark_range_to_current();
+        assert!(app.marked.is_empty());
+
+        app.stage_clipboard(ClipboardMode::Move);
+        assert!(app.clipboard.is_none());
+
+        app.start_delete();
+        assert!(app.input.is_none());
+    }
+
+    #[test]
+    fn search_mode_accepts_all_letters_without_triggering_actions() {
+        let root = tmp("search-typing");
+        fs::write(root.join("proxy_view.txt"), "x").unwrap();
+        let (tx, _rx) = unbounded();
+        let mut app = App::new(root.0.clone(), Config::default(), tx).unwrap();
+        app.enter_search();
+
+        for ch in ['v', 'S', 'I', 'A', 'y', 'x', 'p'] {
+            let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+            app.on_key(key).unwrap();
+        }
+        assert_eq!(app.search.query, "vSIAyxp");
+        assert!(app.marked.is_empty());
+        assert!(app.clipboard.is_none());
+        assert!(app.operation.is_none());
+    }
+
+    #[test]
+    fn context_menu_handles_deleted_target_safely() {
+        let root = tmp("menu-refresh");
+        let file = root.join("gone.txt");
+        fs::write(&file, "x").unwrap();
+        let (tx, _rx) = unbounded();
+        let mut app = App::new(root.0.clone(), Config::default(), tx).unwrap();
+        app.open_context_menu((1, 1), Some(file.clone()));
+
+        // Simulate external deletion & async tree refresh while menu is open.
+        fs::remove_file(&file).unwrap();
+        app.on_fs_changed(vec![root.0.clone()]);
+
+        // Executing Rename on the stale menu target must not panic.
+        let target = app.menu.take().and_then(|m| m.target);
+        app.execute_menu_item(super::super::menu::MenuItem::Rename, target)
+            .unwrap();
+        assert!(app.input.is_none());
+        assert!(app.status.contains("no longer exists"));
+    }
+
+    #[test]
+    fn validate_entry_name_rejects_dot_and_separators() {
+        assert!(validate_entry_name("").is_err());
+        assert!(validate_entry_name(".").is_err());
+        assert!(validate_entry_name("..").is_err());
+        assert!(validate_entry_name("a/b").is_err());
+        assert!(validate_entry_name("a\\b").is_err());
+        assert!(validate_entry_name("ok.txt").is_ok());
     }
 
     #[test]

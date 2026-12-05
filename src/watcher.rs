@@ -26,7 +26,11 @@ impl FsWatcher {
                     let mut paths: HashSet<PathBuf> = HashSet::new();
                     for ev in events {
                         for p in &ev.paths {
-                            // Report the parent directory — that's what we need to re-read.
+                            // Report both the parent directory and the path itself if it's a
+                            // directory (some backends report events directly on the directory).
+                            if p.is_dir() {
+                                paths.insert(p.clone());
+                            }
                             if let Some(parent) = p.parent() {
                                 paths.insert(parent.to_path_buf());
                             }
@@ -36,8 +40,8 @@ impl FsWatcher {
                         let _ = tx.send(AppEvent::FsChanged(paths.into_iter().collect()));
                     }
                 }
-                Err(errs) => {
-                    eprintln!("watcher errors: {:?}", errs);
+                Err(_errs) => {
+                    // Never write to stderr while the TUI owns the terminal in raw mode.
                 }
             },
         )?;

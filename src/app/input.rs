@@ -4,55 +4,54 @@ use crossterm::event::{
 };
 use std::time::{Duration, Instant};
 
-use super::{Action, App, ClipboardMode, HELP_PAGES_LEN, Mode};
-use crate::config::DoubleClick;
+use super::{Action, App, ClipboardMode, Mode};
+use crate::{config::DoubleClick, ui::HELP_PAGES_LEN};
 
 impl App {
     pub(super) fn on_key_normal(&mut self, key: KeyEvent) -> Result<Action> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.should_quit = true
-            }
-            KeyCode::Down | KeyCode::Char('s') => self.tree_move(1),
-            KeyCode::Up | KeyCode::Char('w') => self.tree_move(-1),
-            KeyCode::PageDown | KeyCode::Char('d')
-                if key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                self.tree_move(10)
-            }
-            KeyCode::PageUp | KeyCode::Char('u')
-                if key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                self.tree_move(-10)
-            }
+            KeyCode::Char('q') if !ctrl && !alt => self.should_quit = true,
+            KeyCode::Char('c') if ctrl => self.should_quit = true,
+            KeyCode::Down | KeyCode::Char('s') if !ctrl && !alt => self.tree_move(1),
+            KeyCode::Up | KeyCode::Char('w') if !ctrl && !alt => self.tree_move(-1),
+            KeyCode::Char('d') if ctrl => self.tree_move(10),
+            KeyCode::Char('u') if ctrl => self.tree_move(-10),
             KeyCode::PageDown => self.tree_move(10),
             KeyCode::PageUp => self.tree_move(-10),
-            KeyCode::Home | KeyCode::Char('g') => self.selected = 0,
-            KeyCode::End | KeyCode::Char('G') if !self.tree.visible.is_empty() => {
+            KeyCode::Home | KeyCode::Char('g') if !ctrl && !alt => self.selected = 0,
+            KeyCode::End | KeyCode::Char('G') if !ctrl && !alt && !self.tree.visible.is_empty() => {
                 self.selected = self.tree.visible.len() - 1;
             }
-            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right | KeyCode::Char('l') => {
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right | KeyCode::Char('l')
+                if !ctrl && !alt =>
+            {
                 if let Some(idx) = self.selected_node() {
                     if self.tree.nodes[idx].is_dir {
-                        self.toggle_and_reselect(idx)?;
+                        if let Err(e) = self.toggle_and_reselect(idx) {
+                            self.flash(format!("expand failed: {e}"));
+                        }
                     } else if key.code == KeyCode::Enter {
                         return self.activate_selected();
                     }
                 }
             }
-            KeyCode::Left | KeyCode::Char('u') => {
+            KeyCode::Left | KeyCode::Char('u') if !ctrl && !alt => {
                 if let Some(idx) = self.selected_node() {
                     if idx == 0 {
-                        match self.ascend_root()? {
-                            Some(new_root) => {
+                        match self.ascend_root() {
+                            Ok(Some(new_root)) => {
                                 self.flash(format!("root: {}", new_root.display()));
                                 return Ok(Action::RootChanged);
                             }
-                            None => self.flash("already at filesystem root"),
+                            Ok(None) => self.flash("already at filesystem root"),
+                            Err(e) => self.flash(format!("ascend failed: {e}")),
                         }
                     } else if self.tree.nodes[idx].is_dir && self.tree.nodes[idx].expanded {
-                        self.toggle_and_reselect(idx)?;
+                        if let Err(e) = self.toggle_and_reselect(idx) {
+                            self.flash(format!("collapse failed: {e}"));
+                        }
                     } else if let Some(parent) = self.tree.nodes[idx].parent
                         && let Some(pos) = self.tree.visible.iter().position(|&i| i == parent)
                     {
@@ -60,63 +59,76 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('f') => match self.descend_root()? {
-                Some(new_root) => {
+            KeyCode::Char('f') if !ctrl && !alt => match self.descend_root() {
+                Ok(Some(new_root)) => {
                     self.flash(format!("root: {}", new_root.display()));
                     return Ok(Action::RootChanged);
                 }
-                None => self.flash("select a subdirectory to focus"),
+                Ok(None) => self.flash("select a subdirectory to focus"),
+                Err(e) => self.flash(format!("focus failed: {e}")),
             },
-            KeyCode::Char('o') => {
+            KeyCode::Char('o') if !ctrl && !alt => {
                 if let Some(idx) = self.selected_node()
                     && !self.tree.nodes[idx].is_dir
                 {
                     return Ok(Action::OpenInEditor(self.tree.nodes[idx].path.clone()));
                 }
             }
-            KeyCode::Char('n') => self.start_new_file(),
-            KeyCode::Char('N') => self.start_new_folder(),
-            KeyCode::Char('R') => self.start_rename(),
-            KeyCode::Char('D') => self.start_delete(),
-            KeyCode::Char('v') => self.toggle_mark_current(),
-            KeyCode::Char('S') => self.mark_range_to_current(),
-            KeyCode::Char('I') => self.invert_visible_marks(),
-            KeyCode::Char('V') => self.clear_marks(),
-            KeyCode::Char('A') => self.mark_visible(),
-            KeyCode::Char('y') => self.stage_clipboard(ClipboardMode::Copy),
-            KeyCode::Char('x') => self.stage_clipboard(ClipboardMode::Move),
-            KeyCode::Char('p') => self.paste_clipboard()?,
-            KeyCode::Char('z') => self.undo_last()?,
-            KeyCode::Char('C') => self.cycle_conflict_policy(),
-            KeyCode::Char('m') => self.add_bookmark(),
-            KeyCode::Char('\'') => self.jump_bookmark()?,
-            KeyCode::Char('M') => return Ok(self.open_selected_in_filemanager()),
-            KeyCode::Char(':') => self.start_command(),
-            KeyCode::Char('/') => self.enter_search()?,
-            KeyCode::Char('h') => self.show_help = true,
-            KeyCode::Char('.') => {
+            KeyCode::Char('n') if !ctrl && !alt => self.start_new_file(),
+            KeyCode::Char('N') if !ctrl && !alt => self.start_new_folder(),
+            KeyCode::Char('R') if !ctrl && !alt => self.start_rename(),
+            KeyCode::Char('D') if !ctrl && !alt => self.start_delete(),
+            KeyCode::Char('v') if !ctrl && !alt => self.toggle_mark_current(),
+            KeyCode::Char('S') if !ctrl && !alt => self.mark_range_to_current(),
+            KeyCode::Char('I') if !ctrl && !alt => self.invert_visible_marks(),
+            KeyCode::Char('V') if !ctrl && !alt => self.clear_marks(),
+            KeyCode::Char('A') if !ctrl && !alt => self.mark_visible(),
+            KeyCode::Char('y') if !ctrl && !alt => self.stage_clipboard(ClipboardMode::Copy),
+            KeyCode::Char('x') if !ctrl && !alt => self.stage_clipboard(ClipboardMode::Move),
+            KeyCode::Char('p') if !ctrl && !alt => self.paste_clipboard(),
+            KeyCode::Char('z') if !ctrl && !alt => self.undo_last(),
+            KeyCode::Char('C') if !ctrl && !alt => self.cycle_conflict_policy(),
+            KeyCode::Char('m') if !ctrl && !alt => self.add_bookmark(),
+            KeyCode::Char('\'') if !ctrl && !alt => return Ok(self.jump_bookmark()),
+            KeyCode::Char('M') if !ctrl && !alt => return Ok(self.open_selected_in_filemanager()),
+            KeyCode::Char(':') if !ctrl && !alt => self.start_command(),
+            KeyCode::Char('/') if !ctrl && !alt => self.enter_search(),
+            KeyCode::Char('h') if !ctrl && !alt => self.show_help = true,
+            KeyCode::Char('.') if !ctrl && !alt => {
                 self.tree.opts.show_hidden = !self.tree.opts.show_hidden;
-                self.tree.rescan()?;
+                if let Err(e) = self.tree.rescan() {
+                    self.flash(format!("rescan failed: {e}"));
+                    return Ok(Action::None);
+                }
                 self.selected = self.selected.min(self.tree.visible.len().saturating_sub(1));
+                self.preview.invalidate();
                 self.flash(if self.tree.opts.show_hidden {
                     "hidden files: shown"
                 } else {
                     "hidden files: hidden"
                 });
             }
-            KeyCode::Char('i') => {
+            KeyCode::Char('i') if !ctrl && !alt => {
                 self.tree.opts.respect_gitignore = !self.tree.opts.respect_gitignore;
-                self.tree.rescan()?;
+                if let Err(e) = self.tree.rescan() {
+                    self.flash(format!("rescan failed: {e}"));
+                    return Ok(Action::None);
+                }
                 self.selected = self.selected.min(self.tree.visible.len().saturating_sub(1));
+                self.preview.invalidate();
                 self.flash(if self.tree.opts.respect_gitignore {
                     "gitignore: respected"
                 } else {
                     "gitignore: disabled"
                 });
             }
-            KeyCode::Char('r') => {
-                self.tree.rescan()?;
+            KeyCode::Char('r') if !ctrl && !alt => {
+                if let Err(e) = self.tree.rescan() {
+                    self.flash(format!("rescan failed: {e}"));
+                    return Ok(Action::None);
+                }
                 self.selected = self.selected.min(self.tree.visible.len().saturating_sub(1));
+                self.preview.invalidate();
                 self.flash("rescanned");
             }
             _ => {}
@@ -125,25 +137,12 @@ impl App {
     }
 
     pub(super) fn on_key_search(&mut self, key: KeyEvent) -> Result<Action> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc => self.exit_search(),
-            KeyCode::Enter if let Some(m) = self.search.selected_match() => {
-                let is_dir = m.is_dir;
-                let path = m.path.clone();
-                self.exit_search();
-                if is_dir {
-                    if let Some(node_idx) = self.tree.find_by_path(&path) {
-                        let _ = self.tree.expand(node_idx);
-                        self.tree.rebuild_visible();
-                        if let Some(pos) = self.tree.visible.iter().position(|&i| i == node_idx) {
-                            self.selected = pos;
-                        }
-                    }
-                } else {
-                    return Ok(Action::OpenInEditor(path));
-                }
-            }
-            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Enter => return self.activate_selected(),
+            KeyCode::Char('o') if ctrl => {
                 if let Some(path) = self.search.selected_match().map(|m| m.path.clone()) {
                     self.exit_search();
                     if let Some(node_idx) = self.tree.ensure_loaded(&path) {
@@ -151,13 +150,18 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('v') => self.toggle_mark_current(),
-            KeyCode::Char('S') => self.mark_range_to_current(),
-            KeyCode::Char('I') => self.invert_visible_marks(),
-            KeyCode::Char('A') => self.mark_search_matches(),
-            KeyCode::Char('y') => self.stage_clipboard(ClipboardMode::Copy),
-            KeyCode::Char('x') => self.stage_clipboard(ClipboardMode::Move),
-            KeyCode::Char('p') => self.paste_clipboard()?,
+            KeyCode::Char('v') if alt => self.toggle_mark_current(),
+            KeyCode::Char('t') if ctrl => self.toggle_mark_current(),
+            KeyCode::Char('s') | KeyCode::Char('S') if alt => self.mark_range_to_current(),
+            KeyCode::Char('i') | KeyCode::Char('I') if alt => self.invert_visible_marks(),
+            KeyCode::Char('a') | KeyCode::Char('A') if alt || ctrl => self.mark_search_matches(),
+            KeyCode::Char('y') | KeyCode::Char('Y') if alt || ctrl => {
+                self.stage_clipboard(ClipboardMode::Copy)
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') if alt || ctrl => {
+                self.stage_clipboard(ClipboardMode::Move)
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') if alt || ctrl => self.paste_clipboard(),
             KeyCode::Tab => {
                 self.search.cycle_kind();
                 self.flash(format!("search: {:?}", self.search.kind).to_lowercase());
@@ -169,10 +173,8 @@ impl App {
             KeyCode::Backspace => self.search.mutate_query(|q| {
                 q.pop();
             }),
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.exit_search()
-            }
-            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('c') if ctrl => self.exit_search(),
+            KeyCode::Char('w') if ctrl => {
                 self.search.mutate_query(|q| {
                     while matches!(q.chars().last(), Some(c) if c.is_whitespace()) {
                         q.pop();
@@ -182,14 +184,14 @@ impl App {
                     }
                 });
             }
-            KeyCode::Char(c) => self.search.mutate_query(|q| q.push(c)),
+            KeyCode::Char(c) if !ctrl && !alt => self.search.mutate_query(|q| q.push(c)),
             _ => {}
         }
         Ok(Action::None)
     }
 
     pub(super) fn on_key(&mut self, key: KeyEvent) -> Result<Action> {
-        if key.kind != KeyEventKind::Press {
+        if key.kind == KeyEventKind::Release {
             return Ok(Action::None);
         }
         if self.show_help {
@@ -246,7 +248,8 @@ impl App {
                 let target_row = self.list_scroll + row_offset;
                 let target = if target_row < self.tree.visible.len() {
                     self.selected = target_row;
-                    Some(self.tree.visible[target_row])
+                    let idx = self.tree.visible[target_row];
+                    Some(self.tree.nodes[idx].path.clone())
                 } else {
                     None
                 };

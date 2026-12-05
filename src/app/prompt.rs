@@ -6,6 +6,7 @@ pub enum PromptKind {
     NewFolder,
     Rename,
     Delete,
+    DeleteMarked,
     Command,
 }
 

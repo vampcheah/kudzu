@@ -45,7 +45,13 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         $env:Path = "$cargoBin;$env:Path"
     } else {
         Write-Host "cargo not found. Installing Rust via rustup..."
-        $arch = if ([Environment]::Is64BitOperatingSystem) { 'x86_64' } else { 'i686' }
+        $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {
+            'aarch64'
+        } elseif ([Environment]::Is64BitOperatingSystem) {
+            'x86_64'
+        } else {
+            'i686'
+        }
         $url = "https://win.rustup.rs/$arch"
         $installer = Join-Path $env:TEMP 'rustup-init.exe'
         Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing

@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -35,17 +37,19 @@ impl MenuItem {
 
 #[derive(Debug, Clone)]
 pub struct ContextMenu {
-    /// Tree node index the menu targets. `None` when the right-click landed
-    /// on empty space — in that case actions operate on the tree root.
-    pub target: Option<usize>,
+    /// Full path of the tree node the menu targets. `None` when the right-click
+    /// landed on empty space — in that case actions operate on the tree root.
+    /// Storing a path (rather than a Vec index) keeps the menu safe across
+    /// asynchronous tree refreshes.
+    pub target: Option<PathBuf>,
     pub items: Vec<MenuItem>,
     pub selected: usize,
     pub anchor: (u16, u16),
 }
 
 impl App {
-    pub(super) fn menu_target_dir(&self, target: Option<usize>) -> std::path::PathBuf {
-        match target {
+    pub(super) fn menu_target_dir(&self, target: Option<&PathBuf>) -> PathBuf {
+        match target.and_then(|p| self.tree.find_by_path(p)) {
             Some(idx) => {
                 let node = &self.tree.nodes[idx];
                 if node.is_dir {
@@ -56,14 +60,26 @@ impl App {
                         .unwrap_or_else(|| self.tree.root.clone())
                 }
             }
-            None => self.tree.root.clone(),
+            None => target
+                .and_then(|p| {
+                    if p.is_dir() {
+                        Some(p.clone())
+                    } else {
+                        p.parent().map(|parent| parent.to_path_buf())
+                    }
+                })
+                .unwrap_or_else(|| self.tree.root.clone()),
         }
     }
 
-    pub(super) fn open_context_menu(&mut self, anchor: (u16, u16), target: Option<usize>) {
+    pub(super) fn open_context_menu(&mut self, anchor: (u16, u16), target: Option<PathBuf>) {
         let mut items = vec![MenuItem::NewFolder, MenuItem::NewFile];
-        match target {
-            Some(idx) if idx != 0 => {
+        let target_node = target
+            .as_deref()
+            .and_then(|p| self.tree.find_by_path(p))
+            .filter(|&idx| idx != 0);
+        match target_node {
+            Some(idx) => {
                 items.push(MenuItem::ToggleMark);
                 items.push(MenuItem::MarkRange);
                 items.push(MenuItem::InvertMarks);
@@ -75,7 +91,7 @@ impl App {
                     items.push(MenuItem::OpenFile);
                 }
             }
-            _ => {
+            None => {
                 items.push(MenuItem::InvertMarks);
                 items.push(MenuItem::OpenFolder);
             }
@@ -106,7 +122,7 @@ impl App {
             }
             KeyCode::Enter => {
                 let item = menu.items[menu.selected];
-                let target = menu.target;
+                let target = menu.target.clone();
                 self.menu = None;
                 return self.execute_menu_item(item, target);
             }
@@ -118,7 +134,7 @@ impl App {
     pub(super) fn execute_menu_item(
         &mut self,
         item: MenuItem,
-        target: Option<usize>,
+        target: Option<PathBuf>,
     ) -> Result<Action> {
         match item {
             MenuItem::NewFile | MenuItem::NewFolder => {
@@ -127,7 +143,7 @@ impl App {
                 } else {
                     PromptKind::NewFolder
                 };
-                let dir = self.menu_target_dir(target);
+                let dir = self.menu_target_dir(target.as_ref());
                 self.input = Some(Prompt {
                     kind,
                     buffer: String::new(),
@@ -136,52 +152,70 @@ impl App {
                 });
             }
             MenuItem::Rename => {
-                if let Some(idx) = target
-                    && idx != 0
-                {
-                    let node = &self.tree.nodes[idx];
-                    let name = node.name.clone();
-                    let cursor = name.chars().count();
-                    self.input = Some(Prompt {
-                        kind: PromptKind::Rename,
-                        buffer: name,
-                        cursor,
-                        target: node.path.clone(),
-                    });
-                }
+                let Some(idx) = target
+                    .as_deref()
+                    .and_then(|p| self.tree.find_by_path(p))
+                    .filter(|&i| i != 0)
+                else {
+                    self.flash("item no longer exists");
+                    return Ok(Action::None);
+                };
+                let node = &self.tree.nodes[idx];
+                let name = node.name.clone();
+                let cursor = name.chars().count();
+                self.input = Some(Prompt {
+                    kind: PromptKind::Rename,
+                    buffer: name,
+                    cursor,
+                    target: node.path.clone(),
+                });
             }
             MenuItem::Delete => {
-                if let Some(idx) = target
-                    && idx != 0
-                {
-                    let node = &self.tree.nodes[idx];
-                    self.input = Some(Prompt {
-                        kind: PromptKind::Delete,
-                        buffer: String::new(),
-                        cursor: 0,
-                        target: node.path.clone(),
-                    });
+                let Some(path) = target.filter(|p| p != &self.tree.root) else {
+                    self.flash("cannot delete the root");
+                    return Ok(Action::None);
+                };
+                if self.tree.find_by_path(&path).is_none() {
+                    self.flash("item no longer exists");
+                    return Ok(Action::None);
                 }
+                let kind = if self.marked.contains(&path) {
+                    PromptKind::DeleteMarked
+                } else {
+                    PromptKind::Delete
+                };
+                self.input = Some(Prompt {
+                    kind,
+                    buffer: String::new(),
+                    cursor: 0,
+                    target: path,
+                });
             }
             MenuItem::ToggleMark => {
-                if let Some(idx) = target
-                    && idx != 0
+                if let Some(path) = target
+                    && path != self.tree.root
                 {
-                    self.toggle_mark_path(self.tree.nodes[idx].path.clone());
+                    if self.tree.find_by_path(&path).is_some() {
+                        self.toggle_mark_path(path);
+                    } else {
+                        self.flash("item no longer exists");
+                    }
                 }
             }
             MenuItem::MarkRange => self.mark_range_to_current(),
             MenuItem::InvertMarks => self.invert_visible_marks(),
             MenuItem::OpenFile => {
-                if let Some(idx) = target {
-                    let node = &self.tree.nodes[idx];
-                    if !node.is_dir {
-                        return Ok(Action::OpenInEditor(node.path.clone()));
-                    }
+                let Some(idx) = target.as_deref().and_then(|p| self.tree.find_by_path(p)) else {
+                    self.flash("item no longer exists");
+                    return Ok(Action::None);
+                };
+                let node = &self.tree.nodes[idx];
+                if !node.is_dir {
+                    return Ok(Action::OpenInEditor(node.path.clone()));
                 }
             }
             MenuItem::OpenFolder => {
-                let dir = self.menu_target_dir(target);
+                let dir = self.menu_target_dir(target.as_ref());
                 return Ok(Action::OpenInFileManager(dir));
             }
         }
@@ -212,7 +246,7 @@ impl App {
                     && (row_in as usize) < menu.items.len()
                 {
                     let item = menu.items[row_in as usize];
-                    let target = menu.target;
+                    let target = menu.target.clone();
                     self.menu = None;
                     return self.execute_menu_item(item, target);
                 }

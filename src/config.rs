@@ -69,11 +69,18 @@ fn default_file_manager() -> &'static str {
     default_file_opener()
 }
 
-fn default_file_opener() -> &'static str {
+pub(crate) fn default_file_opener() -> &'static str {
     std::cfg_select! {
         target_os = "macos" => "open",
         target_os = "windows" => "explorer",
         _ => "xdg-open",
+    }
+}
+
+pub(crate) fn default_editor() -> &'static str {
+    std::cfg_select! {
+        target_os = "windows" => "notepad",
+        _ => "vi",
     }
 }
 
@@ -107,11 +114,37 @@ fn config_path() -> Option<PathBuf> {
     if let Ok(dir) = env::var("XDG_CONFIG_HOME")
         && !dir.is_empty()
     {
-        return Some(PathBuf::from(dir).join("kudzu/config.toml"));
+        return Some(PathBuf::from(dir).join("kudzu").join("config.toml"));
     }
-    env::var("HOME")
-        .ok()
-        .map(|h| PathBuf::from(h).join(".config/kudzu/config.toml"))
+    if let Ok(home) = env::var("HOME")
+        && !home.is_empty()
+    {
+        return Some(
+            PathBuf::from(home)
+                .join(".config")
+                .join("kudzu")
+                .join("config.toml"),
+        );
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = env::var("APPDATA")
+            && !appdata.is_empty()
+        {
+            return Some(PathBuf::from(appdata).join("kudzu").join("config.toml"));
+        }
+        if let Ok(profile) = env::var("USERPROFILE")
+            && !profile.is_empty()
+        {
+            return Some(
+                PathBuf::from(profile)
+                    .join(".config")
+                    .join("kudzu")
+                    .join("config.toml"),
+            );
+        }
+    }
+    None
 }
 
 /// Parse the user config as real TOML, while keeping the accepted surface
@@ -153,10 +186,65 @@ fn parse_double_click(s: &str) -> Result<DoubleClick, String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliAction {
+    Run,
+    Help,
+    Version,
+    PrintConfig,
+    InitConfig,
+}
+
 fn apply_cli<I: IntoIterator<Item = String>>(cfg: &mut Config, args: I) -> Result<()> {
+    match parse_cli_args(cfg, args)? {
+        CliAction::Run => Ok(()),
+        CliAction::Help => {
+            print_help();
+            std::process::exit(0);
+        }
+        CliAction::Version => {
+            println!("kudzu {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
+        CliAction::PrintConfig => {
+            print!("{}", default_config_text(cfg));
+            std::process::exit(0);
+        }
+        CliAction::InitConfig => {
+            let path =
+                config_path().ok_or_else(|| anyhow::anyhow!("could not resolve config path"))?;
+            if path.exists() {
+                bail!("config already exists: {}", path.display());
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&path, default_config_text(cfg))?;
+            println!("created {}", path.display());
+            std::process::exit(0);
+        }
+    }
+}
+
+fn parse_cli_args<I: IntoIterator<Item = String>>(cfg: &mut Config, args: I) -> Result<CliAction> {
     let mut positional: Option<PathBuf> = None;
+    let mut action = CliAction::Run;
+    let mut end_of_flags = false;
+
     for arg in args {
-        if let Some(rest) = arg.strip_prefix("--") {
+        if !end_of_flags && arg == "--" {
+            end_of_flags = true;
+            continue;
+        }
+        if !end_of_flags && arg == "-h" {
+            action = CliAction::Help;
+            continue;
+        }
+        if !end_of_flags && arg == "-V" {
+            action = CliAction::Version;
+            continue;
+        }
+        if !end_of_flags && let Some(rest) = arg.strip_prefix("--") {
             let (name, value) = match rest.split_once('=') {
                 Some((n, v)) => (n, Some(v.to_string())),
                 None => (rest, None),
@@ -192,25 +280,16 @@ fn apply_cli<I: IntoIterator<Item = String>>(cfg: &mut Config, args: I) -> Resul
                         value.ok_or_else(|| anyhow::anyhow!("--file-manager requires =<cmd>"))?;
                 }
                 "help" | "h" => {
-                    print_help();
-                    std::process::exit(0);
+                    action = CliAction::Help;
+                }
+                "version" => {
+                    action = CliAction::Version;
                 }
                 "print-config" => {
-                    print!("{}", default_config_text(cfg));
-                    std::process::exit(0);
+                    action = CliAction::PrintConfig;
                 }
                 "init-config" => {
-                    let path = config_path()
-                        .ok_or_else(|| anyhow::anyhow!("could not resolve config path"))?;
-                    if path.exists() {
-                        bail!("config already exists: {}", path.display());
-                    }
-                    if let Some(parent) = path.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::write(&path, default_config_text(cfg))?;
-                    println!("created {}", path.display());
-                    std::process::exit(0);
+                    action = CliAction::InitConfig;
                 }
                 other => bail!("unknown flag --{}", other),
             }
@@ -223,7 +302,7 @@ fn apply_cli<I: IntoIterator<Item = String>>(cfg: &mut Config, args: I) -> Resul
     if positional.is_some() {
         cfg.root = positional;
     }
-    Ok(())
+    Ok(action)
 }
 
 fn print_help() {
@@ -248,10 +327,12 @@ fn print_help() {
              --no-osc7                disable OSC 7 reports (default)\n\
              --print-config           print the effective config and exit\n\
              --init-config            create the default config file and exit\n\
-             --help                   print this help\n\
+             -V, --version            print version and exit\n\
+             -h, --help               print this help\n\
          \n\
          CONFIG FILE:\n\
-             $XDG_CONFIG_HOME/kudzu/config.toml (or ~/.config/kudzu/config.toml)\n\
+             $XDG_CONFIG_HOME/kudzu/config.toml (or ~/.config/kudzu/config.toml,\n\
+             %APPDATA%\\kudzu\\config.toml on Windows)\n\
          "
     );
 }
@@ -317,7 +398,24 @@ fn default_config_text(cfg: &Config) -> String {
 }
 
 fn toml_string(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn toml_key(s: &str) -> String {
@@ -392,5 +490,38 @@ mod tests {
     fn unknown_config_key_errors() {
         let mut cfg = Config::default();
         assert!(apply_toml(&mut cfg, "wat = true").is_err());
+    }
+
+    #[test]
+    fn double_dash_allows_flag_like_path() {
+        let mut cfg = Config::default();
+        let action =
+            parse_cli_args(&mut cfg, vec!["--".to_string(), "--weird-dir".to_string()]).unwrap();
+        assert_eq!(action, CliAction::Run);
+        assert_eq!(cfg.root, Some(PathBuf::from("--weird-dir")));
+    }
+
+    #[test]
+    fn print_config_applies_following_flags() {
+        let mut cfg = Config::default();
+        let action = parse_cli_args(
+            &mut cfg,
+            vec!["--print-config".to_string(), "--show-hidden".to_string()],
+        )
+        .unwrap();
+        assert_eq!(action, CliAction::PrintConfig);
+        assert!(cfg.show_hidden);
+    }
+
+    #[test]
+    fn default_config_roundtrips_control_chars() {
+        let cfg = Config {
+            gui_editor: "code --flag=\"a\\b\"\t\n".to_string(),
+            ..Config::default()
+        };
+        let rendered = default_config_text(&cfg);
+        let mut parsed = Config::default();
+        apply_toml(&mut parsed, &rendered).unwrap();
+        assert_eq!(parsed.gui_editor, cfg.gui_editor);
     }
 }

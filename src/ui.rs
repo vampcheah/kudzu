@@ -21,6 +21,8 @@ use ratatui::{
 
 use crate::{
     app::{App, Mode, PromptKind},
+    filetype,
+    preview::human_size,
     search::{SearchKind, SearchMatch},
     tree::Node,
 };
@@ -129,16 +131,11 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         .bg(ACCENT)
         .fg(Color::Black)
         .add_modifier(Modifier::BOLD);
-    let root_cow = app
-        .tree
-        .root
-        .to_str()
-        .map(std::borrow::Cow::Borrowed)
-        .unwrap_or_else(|| std::borrow::Cow::Owned(app.tree.root.display().to_string()));
+    let root_text = filetype::sanitize_for_terminal(&app.tree.root.to_string_lossy());
     let spans = vec![
         Span::styled(mode_text, mode_style),
         Span::raw(" "),
-        Span::raw(root_cow),
+        Span::raw(root_text),
     ];
     let p = Paragraph::new(Line::from(spans));
     f.render_widget(p, area);
@@ -176,7 +173,7 @@ fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
 
     let title = format!(
         " tree · {} nodes · {} visible ",
-        app.tree.nodes.len() - 1,
+        app.tree.nodes.len().saturating_sub(1),
         app.tree.visible.len()
     );
     let list = List::new(items).block(Block::default().borders(Borders::ALL).title(title));
@@ -191,8 +188,9 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
     let height = inner_height.max(1);
 
     let selected = app.search.selected;
-    let scroll = selected.saturating_sub(height / 2);
     let total = app.search.matches.len();
+    let max_scroll = total.saturating_sub(height);
+    let scroll = selected.saturating_sub(height / 2).min(max_scroll);
     let end = (scroll + height).min(total);
 
     let items: Vec<ListItem> = app.search.matches[scroll..end]
@@ -204,15 +202,26 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
         .collect();
 
     let indexed = app.search.nucleo_item_count();
-    let kind = match app.search.kind {
-        SearchKind::Name => "name",
-        SearchKind::Path => "path",
-        SearchKind::Content => "content",
-    };
-    let status = if app.search.indexing {
-        format!(" {kind} matches · {} / indexing\u{2026} ", total)
-    } else {
-        format!(" {kind} matches · {} / {} ", total, indexed)
+    let status = match app.search.kind {
+        SearchKind::Content => {
+            if app.search.indexing {
+                format!(" content matches · {total} · searching\u{2026} ")
+            } else {
+                format!(" content matches · {total} ")
+            }
+        }
+        SearchKind::Name | SearchKind::Path => {
+            let kind = match app.search.kind {
+                SearchKind::Name => "name",
+                SearchKind::Path => "path",
+                SearchKind::Content => unreachable!(),
+            };
+            if app.search.indexing {
+                format!(" {kind} matches · {total} / indexing\u{2026} ")
+            } else {
+                format!(" {kind} matches · {total} / {indexed} ")
+            }
+        }
     };
     let list = List::new(items).block(Block::default().borders(Borders::ALL).title(status));
     let mut state = ListState::default();
@@ -229,12 +238,12 @@ fn inner_rect(area: Rect) -> Rect {
     Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2)
 }
 
-fn render_tree_row<'a>(
-    node: &'a Node,
+fn render_tree_row(
+    node: &Node,
     selected: bool,
     marked: bool,
     highlight: &[u32],
-) -> ListItem<'a> {
+) -> ListItem<'static> {
     let indent: &'static str = get_indent(node.depth);
     let mark: &'static str = if marked { "* " } else { "  " };
     let icon: &'static str = if node.is_dir {
@@ -243,12 +252,13 @@ fn render_tree_row<'a>(
         "  "
     };
     let bs = base_style(node.is_dir, node.is_hidden, node.is_symlink);
-    let mut spans: Vec<Span<'a>> = vec![
+    let clean_name = filetype::sanitize_for_terminal(&node.name);
+    let mut spans: Vec<Span<'static>> = vec![
         Span::raw(indent),
         Span::styled(mark, Style::default().fg(ACCENT)),
         Span::raw(icon),
     ];
-    spans.extend(highlighted_name(&node.name, highlight, bs));
+    spans.extend(highlighted_owned(&clean_name, highlight, bs));
     if node.is_dir {
         spans.push(Span::styled("/", bs));
     }
@@ -258,30 +268,33 @@ fn render_tree_row<'a>(
     finish_row(spans, selected)
 }
 
-fn render_search_row<'a>(m: &'a SearchMatch, selected: bool, marked: bool) -> ListItem<'a> {
+fn render_search_row(m: &SearchMatch, selected: bool, marked: bool) -> ListItem<'static> {
     let mark: &'static str = if marked { "* " } else { "  " };
     let icon: &'static str = if m.is_dir { "▶ " } else { "  " };
     let bs = base_style(m.is_dir, m.is_hidden, m.is_symlink);
-    let mut spans: Vec<Span<'a>> = vec![
+    let clean_name = filetype::sanitize_for_terminal(&m.name);
+    let mut spans: Vec<Span<'static>> = vec![
         Span::styled(mark, Style::default().fg(ACCENT)),
         Span::raw(icon),
     ];
-    spans.extend(highlighted_name(&m.name, &m.indices, bs));
+    spans.extend(highlighted_owned(&clean_name, &m.indices, bs));
     if m.is_dir {
         spans.push(Span::styled("/", bs));
     }
     if !m.parent_rel.is_empty() {
+        let clean_parent = filetype::sanitize_for_terminal(&m.parent_rel);
         spans.push(Span::raw("  "));
         spans.push(Span::raw("in "));
-        spans.push(Span::styled(
-            m.parent_rel.as_str(),
+        spans.extend(highlighted_owned(
+            &clean_parent,
+            &m.parent_indices,
             Style::default().fg(HIDDEN_FG),
         ));
     }
     if let Some(detail) = &m.detail {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(
-            detail.as_str(),
+            filetype::sanitize_for_terminal(detail),
             Style::default().fg(HIDDEN_FG),
         ));
     }
@@ -340,14 +353,13 @@ fn finish_row(spans: Vec<Span<'_>>, selected: bool) -> ListItem<'_> {
     ListItem::new(Line::from(spans)).style(item_style)
 }
 
-fn highlighted_name<'a>(name: &'a str, indices: &[u32], base: Style) -> Vec<Span<'a>> {
+fn highlighted_owned(name: &str, indices: &[u32], base: Style) -> Vec<Span<'static>> {
     if indices.is_empty() {
-        return vec![Span::styled(name, base)];
+        return vec![Span::styled(name.to_string(), base)];
     }
-    // indices are sorted ascending (nucleo guarantee); use byte offsets from
-    // char_indices to avoid String allocation per segment.
+    // indices are sorted ascending (nucleo guarantee); slice on char boundaries.
     let hl = base.fg(MATCH_FG).add_modifier(Modifier::BOLD);
-    let mut spans: Vec<Span<'a>> = Vec::new();
+    let mut spans: Vec<Span<'static>> = Vec::new();
     let mut seg_start = 0usize;
     let mut cur_hl = false;
     let mut idx_pos = 0usize;
@@ -359,7 +371,7 @@ fn highlighted_name<'a>(name: &'a str, indices: &[u32], base: Style) -> Vec<Span
         if is_hl != cur_hl {
             if byte_i > seg_start {
                 spans.push(Span::styled(
-                    &name[seg_start..byte_i],
+                    name[seg_start..byte_i].to_string(),
                     if cur_hl { hl } else { base },
                 ));
             }
@@ -369,7 +381,7 @@ fn highlighted_name<'a>(name: &'a str, indices: &[u32], base: Style) -> Vec<Span
     }
     if seg_start < name.len() {
         spans.push(Span::styled(
-            &name[seg_start..],
+            name[seg_start..].to_string(),
             if cur_hl { hl } else { base },
         ));
     }
@@ -378,15 +390,11 @@ fn highlighted_name<'a>(name: &'a str, indices: &[u32], base: Style) -> Vec<Span
 
 fn draw_info(f: &mut Frame, app: &App, area: Rect) {
     if let Some(prompt) = &app.input {
-        if prompt.kind == PromptKind::Delete {
-            let name = if app.marked.is_empty() {
-                prompt
-                    .target
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| prompt.target.display().to_string())
-            } else {
+        if matches!(prompt.kind, PromptKind::Delete | PromptKind::DeleteMarked) {
+            let name = if prompt.kind == PromptKind::DeleteMarked {
                 format!("{} marked items", app.marked.len())
+            } else {
+                filetype::sanitize_for_terminal(&filetype::short_path(&prompt.target))
             };
             let line = Line::from(vec![
                 Span::styled(
@@ -403,10 +411,23 @@ fn draw_info(f: &mut Frame, app: &App, area: Rect) {
             PromptKind::NewFolder => "new folder: ",
             PromptKind::Rename => "rename: ",
             PromptKind::Command => ":",
-            PromptKind::Delete => unreachable!(),
+            PromptKind::Delete | PromptKind::DeleteMarked => unreachable!(),
         };
-        let before: String = prompt.buffer.chars().take(prompt.cursor).collect();
-        let after: String = prompt.buffer.chars().skip(prompt.cursor).collect();
+        let avail = (area.width as usize).saturating_sub(label.chars().count() + 1);
+        let chars: Vec<char> = prompt.buffer.chars().collect();
+        let cursor = prompt.cursor.min(chars.len());
+        let win_start = if avail > 0 && cursor >= avail {
+            cursor + 1 - avail
+        } else {
+            0
+        };
+        let win_end = if avail > 0 {
+            (win_start + avail).min(chars.len())
+        } else {
+            chars.len()
+        };
+        let before: String = chars[win_start..cursor].iter().collect();
+        let after: String = chars[cursor..win_end].iter().collect();
         let line = Line::from(vec![
             Span::styled(
                 label,
@@ -443,7 +464,19 @@ fn draw_info(f: &mut Frame, app: &App, area: Rect) {
             } else {
                 String::new()
             };
-            let left = Paragraph::new(Span::styled(info, Style::default().fg(Color::Gray)));
+            let left_line = if !app.status.is_empty() {
+                Line::from(vec![
+                    Span::styled(info, Style::default().fg(Color::Gray)),
+                    Span::raw("  "),
+                    Span::styled(
+                        filetype::sanitize_for_terminal(&app.status),
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ),
+                ])
+            } else {
+                Line::from(Span::styled(info, Style::default().fg(Color::Gray)))
+            };
+            let left = Paragraph::new(left_line);
 
             let mut right_spans: Vec<Span> =
                 vec![Span::styled("h help", Style::default().fg(HIDDEN_FG))];
@@ -501,15 +534,14 @@ fn draw_info(f: &mut Frame, app: &App, area: Rect) {
                 format!("[conflict {}]", app.conflict_policy.label()),
                 Style::default().fg(HIDDEN_FG),
             ));
-            if !app.status.is_empty() {
-                right_spans.push(Span::raw("  "));
-                right_spans.push(Span::styled(
-                    app.status.clone(),
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                ));
-            }
             let right_line = Line::from(right_spans);
-            let right_width = (right_line.width() as u16 + 2).min(area.width);
+            let max_right = if app.status.is_empty() {
+                area.width
+            } else {
+                // Keep room on the left so flash/error status stays readable.
+                area.width / 2
+            };
+            let right_width = (right_line.width() as u16 + 2).min(max_right);
 
             let horiz = Layout::default()
                 .direction(Direction::Horizontal)
@@ -528,6 +560,8 @@ struct HelpPage {
     title: &'static str,
     rows: &'static [(&'static str, &'static str)],
 }
+
+pub const HELP_PAGES_LEN: usize = HELP_PAGES.len();
 
 const HELP_PAGES: &[HelpPage] = &[
     HelpPage {
@@ -588,10 +622,12 @@ const HELP_PAGES: &[HelpPage] = &[
             ("Tab", "cycle name/path/content search"),
             ("type", "filter"),
             ("↑ / ↓", "select match"),
-            ("Enter", "jump to (open if file)"),
+            ("Enter", "jump to (open per double_click config)"),
             ("Ctrl-o", "reveal match in tree"),
-            ("v / S / I / A", "mark · range · invert · mark matches"),
-            ("y / x / p", "copy · cut · paste"),
+            ("Alt-v / Ctrl-t", "mark / unmark match"),
+            ("Alt-s / Alt-i", "range mark · invert marks"),
+            ("Alt-a / Ctrl-a", "mark all matches"),
+            ("Alt-y / x / p", "copy · cut · paste (or Ctrl-y/x/p)"),
             ("Backspace", "delete char"),
             ("Ctrl-w", "delete word"),
             ("Esc / Ctrl-c", "exit search"),
@@ -673,11 +709,20 @@ fn draw_help_overlay(f: &mut Frame, app: &App, area: Rect) {
             .unwrap_or(40)
     });
 
+    if area.width < 2 || area.height < 2 {
+        return;
+    }
     let tab_bar_width = tab_bar.width() as u16;
     let inner_width = max_content_width.max(tab_bar_width) + 2;
     let inner_height = (1 + lines.len()) as u16 + 2; // tab bar + content lines + borders
-    let width = inner_width.min(area.width.saturating_sub(2)).max(20);
-    let height = inner_height.min(area.height.saturating_sub(2)).max(6);
+    let width = inner_width
+        .min(area.width.saturating_sub(2))
+        .max(20)
+        .min(area.width);
+    let height = inner_height
+        .min(area.height.saturating_sub(2))
+        .max(6)
+        .min(area.height);
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     let popup = Rect::new(x, y, width, height);
@@ -704,20 +749,5 @@ fn draw_help_overlay(f: &mut Frame, app: &App, area: Rect) {
     if inner.height > 1 {
         let content_area = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
         f.render_widget(Paragraph::new(lines), content_area);
-    }
-}
-
-fn human_size(bytes: u64) -> String {
-    const UNITS: &[&str] = &["B", "K", "M", "G", "T"];
-    let mut v = bytes as f64;
-    let mut unit = 0;
-    while v >= 1024.0 && unit + 1 < UNITS.len() {
-        v /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{}{}", bytes, UNITS[0])
-    } else {
-        format!("{:.1}{}", v, UNITS[unit])
     }
 }

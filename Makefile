@@ -22,7 +22,7 @@ check-rust:
 	fi
 
 build: check-rust
-	@. "$$HOME/.cargo/env" 2>/dev/null; cargo build --release
+	@if [ -f "$$HOME/.cargo/env" ]; then . "$$HOME/.cargo/env"; fi; cargo build --release
 
 ci: fmt clippy test
 
@@ -43,14 +43,14 @@ bump-version:
 	./scripts/bump-version "$(bump)" $(if $(tag),--tag,) $(if $(no_verify),--no-verify,)
 
 install: build
-	install -d $(BINDIR)
-	install -m 0755 $(TARGET) $(BINDIR)/$(BIN)
-	ln -sf $(BIN) $(BINDIR)/kz
+	install -d "$(BINDIR)"
+	install -m 0755 "$(TARGET)" "$(BINDIR)/$(BIN)"
+	ln -sf "$(BIN)" "$(BINDIR)/kz"
 	@echo "Installed $(BINDIR)/$(BIN) (with kz symlink)"
 
 uninstall:
-	rm -f $(BINDIR)/$(BIN) $(BINDIR)/kz
+	rm -f "$(BINDIR)/$(BIN)" "$(BINDIR)/kz"
 	@echo "Removed $(BINDIR)/$(BIN) and kz"
 
 clean:
-	@. "$$HOME/.cargo/env" 2>/dev/null; cargo clean
+	@if [ -f "$$HOME/.cargo/env" ]; then . "$$HOME/.cargo/env"; fi; cargo clean

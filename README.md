@@ -88,10 +88,12 @@ On wide terminals, kudzu shows a background-loaded preview pane with file metada
 | (type) | Filter live |
 | `Tab` | Cycle name / path / content search |
 | `↑` / `↓` | Select match |
-| `Enter` | Jump to match / open file |
+| `Enter` | Jump to match / open file (per `double_click` config) |
 | `Ctrl-o` | Reveal selected match in the tree |
-| `v` / `S` / `I` / `A` | Mark match / range select / invert matches / mark all matches |
-| `y` / `x` / `p` | Copy / cut / paste selected or marked files |
+| `Alt-v` / `Ctrl-t` | Mark / unmark match |
+| `Alt-s` / `Alt-i` | Range select / invert matches |
+| `Alt-a` / `Ctrl-a` | Mark all matches |
+| `Alt-y` / `Alt-x` / `Alt-p` (or `Ctrl-y` / `x` / `p`) | Copy / cut / paste selected or marked files |
 | `Backspace` / `Ctrl-w` | Delete char / word |
 | `Esc` / `Ctrl-c` | Exit search |
 
@@ -107,7 +109,7 @@ Press `:` and type commands such as `copy`, `cut`, `paste`, `mark`, `mark visibl
 
 ## Configuration
 
-`~/.config/kudzu/config.toml` (or `$XDG_CONFIG_HOME/kudzu/config.toml`) is parsed as TOML:
+`~/.config/kudzu/config.toml` (or `$XDG_CONFIG_HOME/kudzu/config.toml`, `%APPDATA%\kudzu\config.toml` on Windows) is parsed as TOML:
 
 ```toml
 show_hidden = false          # show hidden files at startup
@@ -135,7 +137,8 @@ kudzu --no-ignore ~/projects
 kudzu --osc7                 # enable OSC 7 reports (e.g. for terminal tab titles)
 kudzu --print-config         # print the effective config
 kudzu --init-config          # create ~/.config/kudzu/config.toml
-kudzu --help
+kudzu --version              # print version
+kudzu --help                 # or -h
 ```
 
 ## Development

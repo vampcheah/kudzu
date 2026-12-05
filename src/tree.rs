@@ -331,7 +331,8 @@ impl Tree {
             .filter(|n| n.is_dir && n.expanded)
             .map(|n| n.path.clone())
             .collect();
-        let old_watched: Vec<PathBuf> = expanded.iter().cloned().collect();
+        let mut old_watched: Vec<PathBuf> = expanded.iter().cloned().collect();
+        old_watched.extend(std::mem::take(&mut self.watch_delta.removed));
 
         let root = self.root.clone();
         *self = Tree::new(root, self.opts)?;
@@ -431,11 +432,24 @@ fn entry_from_dir_entry(path: &Path) -> Option<Entry> {
 mod tests {
     use super::*;
 
-    fn tmp(tag: &str) -> PathBuf {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    impl std::ops::Deref for TempDir {
+        type Target = PathBuf;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    fn tmp(tag: &str) -> TempDir {
         let d = std::env::temp_dir().join(format!("kudzu-{}-{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        d
+        TempDir(d)
     }
 
     #[test]
@@ -445,7 +459,7 @@ mod tests {
         fs::write(root.join("sub/inner.txt"), "").unwrap();
         fs::write(root.join("a.txt"), "").unwrap();
 
-        let mut tree = Tree::new(root.clone(), ScanOptions::default()).unwrap();
+        let mut tree = Tree::new(root.0.clone(), ScanOptions::default()).unwrap();
         assert!(tree.find_by_path(&root.join("a.txt")).is_some());
         assert!(tree.find_by_path(&root.join("sub")).is_some());
         let sub = tree.find_by_path(&root.join("sub")).unwrap();
@@ -457,7 +471,7 @@ mod tests {
     fn refresh_picks_up_new_files() {
         let root = tmp("refresh");
         fs::write(root.join("old.txt"), "").unwrap();
-        let mut tree = Tree::new(root.clone(), ScanOptions::default()).unwrap();
+        let mut tree = Tree::new(root.0.clone(), ScanOptions::default()).unwrap();
         fs::write(root.join("new.txt"), "").unwrap();
         tree.refresh_dir(&root).unwrap();
         assert!(tree.find_by_path(&root.join("new.txt")).is_some());
@@ -469,7 +483,7 @@ mod tests {
         let root = tmp("preserve");
         fs::create_dir(root.join("sub")).unwrap();
         fs::write(root.join("sub/deep.txt"), "").unwrap();
-        let mut tree = Tree::new(root.clone(), ScanOptions::default()).unwrap();
+        let mut tree = Tree::new(root.0.clone(), ScanOptions::default()).unwrap();
         let sub = tree.find_by_path(&root.join("sub")).unwrap();
         tree.toggle_expand(sub).unwrap();
         fs::write(root.join("sibling.txt"), "").unwrap();
@@ -483,7 +497,7 @@ mod tests {
         let root = tmp("preserve-deep");
         fs::create_dir_all(root.join("sub/deep")).unwrap();
         fs::write(root.join("sub/deep/file.txt"), "").unwrap();
-        let mut tree = Tree::new(root.clone(), ScanOptions::default()).unwrap();
+        let mut tree = Tree::new(root.0.clone(), ScanOptions::default()).unwrap();
         let sub = tree.find_by_path(&root.join("sub")).unwrap();
         tree.toggle_expand(sub).unwrap();
         let deep = tree.find_by_path(&root.join("sub/deep")).unwrap();
@@ -508,7 +522,7 @@ mod tests {
         fs::write(root.join("b/y.txt"), "").unwrap();
         fs::write(root.join("top.txt"), "").unwrap();
 
-        let mut tree = Tree::new(root.clone(), ScanOptions::default()).unwrap();
+        let mut tree = Tree::new(root.0.clone(), ScanOptions::default()).unwrap();
         let a = tree.find_by_path(&root.join("a")).unwrap();
         let b = tree.find_by_path(&root.join("b")).unwrap();
         tree.toggle_expand(a).unwrap();
@@ -554,12 +568,12 @@ mod tests {
             respect_gitignore: true,
             ..ScanOptions::default()
         };
-        let tree = Tree::new(root.clone(), opts).unwrap();
+        let tree = Tree::new(root.0.clone(), opts).unwrap();
         assert!(tree.find_by_path(&root.join("hidden.txt")).is_none());
         assert!(tree.find_by_path(&root.join("shown.txt")).is_some());
 
         opts.respect_gitignore = false;
-        let tree = Tree::new(root.clone(), opts).unwrap();
+        let tree = Tree::new(root.0.clone(), opts).unwrap();
         assert!(tree.find_by_path(&root.join("hidden.txt")).is_some());
     }
 
@@ -573,11 +587,11 @@ mod tests {
             respect_gitignore: false,
             show_hidden: false,
         };
-        let tree = Tree::new(root.clone(), opts).unwrap();
+        let tree = Tree::new(root.0.clone(), opts).unwrap();
         assert!(tree.find_by_path(&root.join(".env")).is_none());
 
         opts.show_hidden = true;
-        let tree = Tree::new(root.clone(), opts).unwrap();
+        let tree = Tree::new(root.0.clone(), opts).unwrap();
         assert!(tree.find_by_path(&root.join(".env")).is_some());
     }
 }
